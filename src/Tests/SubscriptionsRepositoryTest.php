@@ -179,6 +179,8 @@ class SubscriptionsRepositoryTest extends TestCase
     {
         $db = TestDatabase::create(false);
         $connection = $db->getDoctrineConnection();
+        $adapter = new SQLiteAdapter(['adapter' => 'sqlite', 'connection' => $connection->getNativeConnection()], null, new NullOutput());
+        $adapter->dropIndex('subscription_period', ['start_date', 'subscription_id']);
         for ($id = 1; $id <= 2; $id++) {
             $connection->insert('subscription_period', ['subscription_id' => 1, 'start_date' => '2026-01-31 12:00:00', 'end_date' => '2026-02-28 12:00:00', 'price_in_pence' => 100, 'date_last_attempted' => '2026-01-31 12:00:00']);
         }

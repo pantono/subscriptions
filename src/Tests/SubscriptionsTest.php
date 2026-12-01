@@ -40,15 +40,11 @@ class SubscriptionsTest extends TestCase
 
     public function testPeriodUsesScheduledBoundaryAndClampsMonthEnd(): void
     {
-        $repository = $this->createMock(SubscriptionsRepository::class);
-        $repository->expects(self::once())->method('saveSubscriptionPeriod')->willReturnCallback(function (SubscriptionPeriod $period): void {
-            $period->setId(1);
-        });
-        $service = new Subscriptions($repository, $this->createStub(Hydrator::class), new EventHelper(new EventDispatcher()), $this->createStub(Payments::class));
-        $method = new \ReflectionMethod(Subscriptions::class, 'createNewPeriodForSubscription');
-        $period = $method->invoke($service, $this->subscription());
-        self::assertSame('2026-01-31 12:00:00', $period->getStartDate()->format('Y-m-d H:i:s'));
-        self::assertSame('2026-02-28 12:00:00', $period->getEndDate()->format('Y-m-d H:i:s'));
+        [$service, $connection] = $this->service($this->subscription(), $this->createStub(Payments::class));
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-01'));
+        $period = $connection->fetchAssociative('SELECT * FROM subscription_period');
+        self::assertSame('2026-01-31 12:00:00', $period['start_date']);
+        self::assertSame('2026-02-28 12:00:00', $period['end_date']);
     }
 
     public function testFreeRenewalAdvancesWithoutAMandate(): void

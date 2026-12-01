@@ -22,6 +22,8 @@ class TestDatabase
         }
         require_once __DIR__ . '/../../migrations/20170300100001_subscriptions_migration.php';
         require_once __DIR__ . '/../../migrations/20261013150000_subscription_renewal_safety.php';
+        require_once __DIR__ . '/../../migrations/20261201130000_subscription_cancellation.php';
+        require_once __DIR__ . '/../../migrations/20261201150000_subscription_scheduled_change.php';
         $adapter = new SQLiteAdapter(['adapter' => 'sqlite', 'connection' => $connection->getNativeConnection()], null, new NullOutput());
         $initial = new \SubscriptionsMigration('test', 20170300100001);
         $initial->setAdapter($adapter);
@@ -30,6 +32,10 @@ class TestDatabase
             $migration = new \SubscriptionRenewalSafety('test', 20261013150000);
             $migration->setAdapter($adapter);
             $migration->up();
+        }
+        foreach ([new \SubscriptionCancellation('test', 20261201130000), new \SubscriptionScheduledChange('test', 20261201150000)] as $migration) {
+            $migration->setAdapter($adapter);
+            $migration->change();
         }
         $db->foreignKeyChecks(true);
         $connection->insert('subscription_type', [

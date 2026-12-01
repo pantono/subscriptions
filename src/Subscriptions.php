@@ -27,6 +27,11 @@ use DateTimeImmutable;
 use RuntimeException;
 use Pantono\Subscriptions\Filter\SubscriptionTypeFilter;
 use Pantono\Subscriptions\Model\SubscriptionType;
+use Pantono\Customers\Model\Customer;
+use Pantono\Customers\Model\Company;
+use Pantono\Payments\Model\PaymentMandate;
+use Pantono\Subscriptions\Event\SubscriptionPaymentTakenEvent;
+use Pantono\Subscriptions\Model\PlanChangeResult;
 
 class Subscriptions
 {
@@ -46,6 +51,102 @@ class Subscriptions
         $this->hydrator = $hydrator;
         $this->eventHelper = $eventHelper;
         $this->payments = $payments;
+    }
+
+    public function start(SubscriptionType $type, Customer|Company $owner, ?PaymentMandate $mandate, ?DateTimeImmutable $now = null, ?string $idempotencyKey = null): Subscription
+    {
+        $this->repository->assertNoPaymentTransaction();
+        if ($idempotencyKey !== null && ($idempotencyKey === '' || strlen($idempotencyKey) > 128)) {
+            throw new InvalidArgumentException('Idempotency key must contain between 1 and 128 bytes');
+        }
+        if ($owner->getId() === null || $type->getId() === null) {
+            throw new InvalidArgumentException('A saved owner and subscription type are required');
+        }
+        if ($idempotencyKey !== null && ($existing = $this->findStart($idempotencyKey, $type, $owner, $mandate)) !== null) {
+            return $existing;
+        }
+        if (!$type->isActive()) {
+            throw new InvalidArgumentException('Subscription type must be active');
+        }
+        $now ??= new DateTimeImmutable();
+        if ($type->getPriceInPence() > 0) {
+            if ($mandate === null || $mandate->getId() === null || $mandate->getPaymentGateway() === null || $mandate->getStatus()?->isActive() !== true || $mandate->getDeletedAt() !== null || ($mandate->getStartDate() !== null && $mandate->getStartDate() > $now) || ($mandate->getEndDate() !== null && $mandate->getEndDate() <= $now)) {
+                throw new InvalidArgumentException('An active saved payment mandate is required');
+            }
+            if ($owner instanceof Customer && $mandate->getCustomer()?->getId() !== $owner->getId()) {
+                throw new InvalidArgumentException('Payment mandate does not belong to the customer');
+            }
+        }
+        $pending = $this->hydrator->lookupRecord(SubscriptionStatus::class, self::STATUS_PENDING);
+        $active = $this->hydrator->lookupRecord(SubscriptionStatus::class, self::STATUS_ACTIVE);
+        if (!$pending instanceof SubscriptionStatus || !$active instanceof SubscriptionStatus) {
+            throw new RuntimeException('Subscription startup statuses do not exist');
+        }
+        $subscription = new Subscription();
+        $subscription->setType($type);
+        $subscription->setCustomer($owner instanceof Customer ? $owner : null);
+        $subscription->setCompany($owner instanceof Company ? $owner : null);
+        $subscription->setPaymentMethod($mandate);
+        $subscription->setIdempotencyKey($idempotencyKey);
+        $subscription->setPriceInPence($type->getPriceInPence());
+        $subscription->setStartDate($now);
+        $subscription->setNextBillingDate($now);
+        $subscription->setStatus($pending);
+        new BillingSchedule()->validate($subscription);
+        try {
+            $this->saveSubscription($subscription);
+        } catch (UniqueConstraintViolationException $e) {
+            if ($idempotencyKey !== null && ($existing = $this->findStart($idempotencyKey, $type, $owner, $mandate)) !== null) {
+                return $existing;
+            }
+            throw $e;
+        }
+        $period = new SubscriptionPeriod();
+        $period->setSubscription($subscription);
+        $period->setStartDate($now);
+        $period->setEndDate(new BillingSchedule()->getPeriodEnd($subscription));
+        $period->setPriceInPence($subscription->getPriceInPence());
+        $this->saveSubscriptionPeriod($period);
+        if ($period->getPriceInPence() > 0) {
+            if (!$this->repository->claimStartupPayment($period->getId(), $now)) {
+                throw new RuntimeException('Startup payment already claimed');
+            }
+            $period->setDateLastAttempted($now);
+            try {
+                $payment = $this->payments->getProviderController($mandate->getPaymentGateway())->chargeMandate($mandate, $period->getPriceInPence(), $period->getPaymentDescriptor());
+            } catch (\Throwable $e) {
+                $this->repository->recordPeriodPaymentError($period->getId(), 'Payment outcome requires reconciliation: ' . $e->getMessage());
+                throw $e;
+            }
+            $period->setPaymentError(null);
+            $period->setPayments([$payment]);
+            $this->saveSubscriptionPeriod($period);
+        }
+        if ($period->isPaid()) {
+            $subscription->setStatus($active);
+            $subscription->setNextBillingDate($period->getEndDate());
+            $this->saveSubscription($subscription);
+            if (isset($payment)) {
+                $this->eventHelper->fireEvent(SubscriptionPaymentTakenEvent::class, [$subscription, $period, $payment]);
+            }
+        }
+        return $subscription;
+    }
+
+    private function findStart(string $key, SubscriptionType $type, Customer|Company $owner, ?PaymentMandate $mandate): ?Subscription
+    {
+        $row = $this->repository->getSubscriptionByIdempotencyKey($key);
+        if ($row === null) {
+            return null;
+        }
+        if ((int)$row['type_id'] !== $type->getId() || (int)($row[$owner instanceof Customer ? 'customer_id' : 'company_id'] ?? 0) !== $owner->getId() || ($row['payment_method_id'] === null ? null : (int)$row['payment_method_id']) !== $mandate?->getId()) {
+            throw new InvalidArgumentException('Idempotency key belongs to a different startup request');
+        }
+        $subscription = $this->hydrator->hydrate(Subscription::class, $row);
+        if (!$subscription instanceof Subscription) {
+            throw new RuntimeException('Unable to hydrate subscription');
+        }
+        return $subscription;
     }
 
     /**
@@ -70,6 +171,96 @@ class Subscriptions
         $subscription->setDateUpdated(new DateTimeImmutable());
         $this->repository->saveModel($subscription);
 
+        $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
+    }
+
+    public function changeType(Subscription $current, SubscriptionType $new, ?PaymentMandate $mandate = null, ?DateTimeImmutable $now = null): PlanChangeResult
+    {
+        $now ??= new DateTimeImmutable();
+        if ($current->getId() === null || $new->getId() === null) {
+            throw new InvalidArgumentException('Saved subscription and type are required');
+        }
+        $type = $this->hydrator->lookupRecord(SubscriptionType::class, $new->getId());
+        if (!$type instanceof SubscriptionType || !$type->isActive()) {
+            throw new InvalidArgumentException('An active saved subscription type is required');
+        }
+        $this->validateDowngrade($current, $type);
+        $date = DateTimeImmutable::createFromInterface($current->getNextBillingDate());
+        if (!$this->repository->setScheduledChange($current->getId(), $type->getId(), $current->getType()->getId(), $current->getPriceInPence(), $date, $now)) {
+            throw new RuntimeException('Subscription cannot be changed in its current state');
+        }
+        $current->setScheduledType($type);
+        $current->setScheduledChangeAt($date);
+        $current->setDateUpdated($now);
+        return new PlanChangeResult('period_end', $date, 0);
+    }
+
+    public function cancelScheduledChange(Subscription $subscription): void
+    {
+        if ($subscription->getId() === null) {
+            throw new InvalidArgumentException('A saved subscription is required');
+        }
+        $now = new DateTimeImmutable();
+        if (!$this->repository->clearScheduledChange($subscription->getId(), $now)) {
+            throw new RuntimeException('Scheduled change cannot be cancelled');
+        }
+        $subscription->setScheduledType(null);
+        $subscription->setScheduledChangeAt(null);
+        $subscription->setDateUpdated($now);
+    }
+
+    private function validateDowngrade(Subscription $current, SubscriptionType $new): void
+    {
+        new BillingSchedule()->validate($current);
+        $old = $current->getType();
+        if ($old->getId() === $new->getId() || $new->getPriceInPence() < 0 || $new->getPriceInPence() > $current->getPriceInPence()) {
+            throw new InvalidArgumentException('Only a different, no-more-expensive type can be scheduled');
+        }
+        if (rtrim($old->getBillingIntervalUnit(), 's') !== rtrim($new->getBillingIntervalUnit(), 's') || $old->getBillingIntervalCount() !== $new->getBillingIntervalCount()) {
+            throw new InvalidArgumentException('Billing intervals must match');
+        }
+        $candidate = clone $current;
+        $candidate->setType($new);
+        $candidate->setPriceInPence($new->getPriceInPence());
+        new BillingSchedule()->validate($candidate);
+    }
+
+    public function cancelAtPeriodEnd(Subscription $subscription): void
+    {
+        $this->changeCancellation($subscription, true, null, false);
+    }
+
+    public function resume(Subscription $subscription): void
+    {
+        $this->changeCancellation($subscription, false, null, false);
+    }
+
+    public function cancelNow(Subscription $subscription, string $reason): void
+    {
+        $this->changeCancellation($subscription, false, $reason, true);
+    }
+
+    private function changeCancellation(Subscription $subscription, bool $scheduled, ?string $reason, bool $immediate): void
+    {
+        if ($subscription->getId() === null) {
+            throw new InvalidArgumentException('A saved subscription is required');
+        }
+        $now = new DateTimeImmutable();
+        $previous = $this->hydrator->lookupRecord(Subscription::class, $subscription->getId());
+        $status = $immediate ? $this->hydrator->lookupRecord(SubscriptionStatus::class, self::STATUS_CANCELLED) : null;
+        if ($immediate && !$status instanceof SubscriptionStatus) {
+            throw new RuntimeException('Cancelled subscription status does not exist');
+        }
+        if (!$this->repository->setCancellation($subscription->getId(), $scheduled, $reason, $now, $immediate)) {
+            throw new RuntimeException('Subscription cannot be cancelled or resumed in its current state');
+        }
+        $subscription->setCancelAtPeriodEnd($scheduled);
+        $subscription->setDateUpdated($now);
+        if ($immediate) {
+            $subscription->setStatus($status);
+            $subscription->setEndDate($now);
+            $subscription->setCancellationReason($reason);
+        }
         $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
     }
 
@@ -145,6 +336,21 @@ class Subscriptions
     {
         new BillingSchedule()->validate($subscription);
         $expectedDate = DateTimeImmutable::createFromInterface($subscription->getNextBillingDate());
+        if ($subscription->isCancelAtPeriodEnd() && $expectedDate <= $now && ($subscription->getEndDate() === null || $subscription->getEndDate() >= $expectedDate)) {
+            $status = $this->hydrator->lookupRecord(SubscriptionStatus::class, self::STATUS_CANCELLED);
+            if (!$status instanceof SubscriptionStatus) {
+                throw new RuntimeException('Cancelled subscription status does not exist');
+            }
+            $previous = $this->hydrator->lookupRecord(Subscription::class, $subscription->getId());
+            $subscription->setStatus($status);
+            $subscription->setEndDate($expectedDate);
+            $subscription->setDateUpdated($now);
+            $this->eventHelper->fireEvent(PreSubscriptionSaveEvent::class, $subscription, $previous);
+            if ($this->repository->finishScheduledCancellation($subscription->getId(), $expectedDate, $now)) {
+                $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
+            }
+            return;
+        }
         $statusId = self::STATUS_ACTIVE;
         if ($subscription->getEndDate() !== null && $subscription->getEndDate() <= $now) {
             $statusId = self::STATUS_EXPIRED;
@@ -171,27 +377,50 @@ class Subscriptions
         }
     }
 
-    private function createNewPeriodForSubscription(Subscription $subscription, ?\DateTimeInterface $now = null): SubscriptionPeriod
+    private function createNewPeriodForSubscription(Subscription &$subscription, ?\DateTimeInterface $now = null): SubscriptionPeriod
     {
         new BillingSchedule()->validate($subscription);
         if ($subscription->getId() === null) {
             throw new InvalidArgumentException('Renewals require a saved subscription');
         }
-        $period = $this->loadRenewalPeriod($subscription);
-        if ($period === null) {
-            $period = new SubscriptionPeriod();
-            $period->setSubscription($subscription);
-            $period->setStartDate(DateTimeImmutable::createFromInterface($subscription->getNextBillingDate()));
-            $period->setEndDate(new BillingSchedule()->getPeriodEnd($subscription));
-            $period->setPriceInPence($subscription->getPriceInPence());
-            try {
-                $this->saveSubscriptionPeriod($period);
-            } catch (UniqueConstraintViolationException $e) {
-                $period = $this->loadRenewalPeriod($subscription);
-                if ($period === null) {
-                    throw $e;
-                }
+        $now = DateTimeImmutable::createFromInterface($now ?? new DateTimeImmutable());
+        $period = null;
+        $prepared = $this->repository->prepareRenewal($subscription->getId(), $subscription->getNextBillingDate(), function (array $row) use (&$subscription, &$period, $now): void {
+            $fresh = $this->hydrator->hydrate(Subscription::class, $row);
+            if (!$fresh instanceof Subscription) {
+                throw new RuntimeException('Unable to hydrate subscription');
             }
+            $subscription = $fresh;
+            if ($subscription->getNextBillingDate() > $now || ($subscription->getEndDate() !== null && $subscription->getEndDate() <= $now)) {
+                throw new RuntimeException('Subscription is no longer due for renewal');
+            }
+            $period = $this->loadRenewalPeriod($subscription);
+            if ($row['scheduled_type_id'] !== null) {
+                if ($row['scheduled_change_at'] !== $row['next_billing_date'] || $period !== null) {
+                    throw new RuntimeException('Scheduled change conflicts with an existing renewal');
+                }
+                $type = $this->hydrator->lookupRecord(SubscriptionType::class, (int)$row['scheduled_type_id']);
+                if (!$type instanceof SubscriptionType || !$type->isActive()) {
+                    throw new RuntimeException('Scheduled subscription type is unavailable');
+                }
+                $this->validateDowngrade($subscription, $type);
+                $this->repository->applyScheduledChange($subscription->getId(), $type->getId(), $type->getPriceInPence(), $now);
+                $subscription->setType($type);
+                $subscription->setPriceInPence($type->getPriceInPence());
+                $subscription->setScheduledType(null);
+                $subscription->setScheduledChangeAt(null);
+            }
+            if ($period === null) {
+                $period = new SubscriptionPeriod();
+                $period->setSubscription($subscription);
+                $period->setStartDate(DateTimeImmutable::createFromInterface($subscription->getNextBillingDate()));
+                $period->setEndDate(new BillingSchedule()->getPeriodEnd($subscription));
+                $period->setPriceInPence($subscription->getPriceInPence());
+                $this->saveSubscriptionPeriod($period);
+            }
+        });
+        if (!$prepared || !$period instanceof SubscriptionPeriod) {
+            throw new RuntimeException('Renewal state changed during processing');
         }
         if ($period->getPriceInPence() === 0 || $period->getPayments() !== [] || $period->getDateLastAttempted() !== null) {
             return $period;
@@ -202,7 +431,7 @@ class Subscriptions
             $this->repository->recordPeriodPaymentError($period->getId(), $period->getPaymentError());
             return $period;
         }
-        $attempted = DateTimeImmutable::createFromInterface($now ?? new DateTimeImmutable());
+        $attempted = $now;
         if (!$this->repository->claimPeriodPayment($period->getId(), $attempted)) {
             return $this->loadRenewalPeriod($subscription) ?? $period;
         }

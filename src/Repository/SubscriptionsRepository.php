@@ -14,6 +14,81 @@ use Pantono\Subscriptions\Filter\SubscriptionTypeFilter;
 class SubscriptionsRepository extends DefaultRepository
 {
 
+    public function setScheduledChange(int $id, int $typeId, int $currentTypeId, int $price, \DateTimeInterface $date, \DateTimeInterface $now): bool
+    {
+        return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+            ->set('scheduled_type_id', ':type')->set('scheduled_change_at', ':date')->set('date_updated', ':now')
+            ->where('id = :id AND status_id = :active AND cancel_at_period_end = 0 AND type_id = :current_type AND price_in_pence = :price AND next_billing_date = :date AND next_billing_date > :now AND (end_date IS NULL OR end_date > :date)')
+            ->setParameter('type', $typeId)->setParameter('current_type', $currentTypeId)->setParameter('price', $price)
+            ->setParameter('id', $id)->setParameter('active', Subscriptions::STATUS_ACTIVE)
+            ->setParameter('date', $date->format('Y-m-d H:i:s'))->setParameter('now', $now->format('Y-m-d H:i:s'))
+            ->executeStatement() === 1;
+    }
+
+    public function clearScheduledChange(int $id, \DateTimeInterface $now): bool
+    {
+        return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+            ->set('scheduled_type_id', 'NULL')->set('scheduled_change_at', 'NULL')->set('date_updated', ':now')
+            ->where('id = :id AND status_id = :active AND scheduled_type_id IS NOT NULL AND scheduled_change_at > :now AND next_billing_date = scheduled_change_at')
+            ->setParameter('id', $id)->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('now', $now->format('Y-m-d H:i:s'))
+            ->executeStatement() === 1;
+    }
+
+    /** @param callable(array<string,mixed>): void $prepare */
+    public function prepareRenewal(int $id, \DateTimeInterface $expectedDate, callable $prepare): bool
+    {
+        $this->assertNoPaymentTransaction();
+        $this->beginTransaction();
+        try {
+            $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+                ->set('date_updated', 'date_updated')->where('id = :id')->setParameter('id', $id)->executeStatement();
+            $row = $this->lookupRecord(Subscription::class, $id);
+            if ($row === null || $row['next_billing_date'] !== $expectedDate->format('Y-m-d H:i:s') || !in_array((int)$row['status_id'], [Subscriptions::STATUS_ACTIVE, Subscriptions::STATUS_PAYMENT_FAILED], true) || (bool)$row['cancel_at_period_end']) {
+                $this->endTransaction();
+                return false;
+            }
+            $prepare($row);
+            $this->endTransaction();
+            return true;
+        } catch (\Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
+    }
+
+    public function applyScheduledChange(int $id, int $typeId, int $price, \DateTimeInterface $now): void
+    {
+        $this->getDb()->update($this->pt('subscription'), [
+            'type_id' => $typeId, 'price_in_pence' => $price, 'scheduled_type_id' => null,
+            'scheduled_change_at' => null, 'date_updated' => $now->format('Y-m-d H:i:s')
+        ], ['id' => $id]);
+    }
+
+    public function assertNoPaymentTransaction(): void
+    {
+        if ($this->getDb()->getDoctrineConnection()->isTransactionActive()) {
+            throw new \LogicException('Subscription startup must run outside an enclosing database transaction');
+        }
+    }
+
+    /** @return array<string,mixed>|null */
+    public function getSubscriptionByIdempotencyKey(string $key): ?array
+    {
+        return $this->getDb()->fetchRow($this->getDb()->select('s.*')->from($this->pt('subscription'), 's')
+            ->where('s.idempotency_key = :key')->setParameter('key', $key));
+    }
+
+    public function claimStartupPayment(int $periodId, \DateTimeInterface $now): bool
+    {
+        $this->assertNoPaymentTransaction();
+        return $this->getDb()->createQueryBuilder()->update($this->pt('subscription_period'))
+            ->set('date_last_attempted', ':now')->set('payment_error', ':error')
+            ->where('id = :id AND date_last_attempted IS NULL')
+            ->setParameter('id', $periodId)->setParameter('now', $now->format('Y-m-d H:i:s'))
+            ->setParameter('error', 'Payment attempt started; reconcile before retrying if no payment is linked')
+            ->executeStatement() === 1;
+    }
+
     /**
      * @return array<int,mixed>
      */
@@ -178,17 +253,61 @@ class SubscriptionsRepository extends DefaultRepository
         }
         $periodTable = $this->pt('subscription_period');
         $subscriptionTable = $this->pt('subscription');
-        return $this->getDb()->createQueryBuilder()->update($this->pt('subscription_period'))
+        $this->beginTransaction();
+        try {
+            $this->getDb()->createQueryBuilder()->update($subscriptionTable)
+                ->set('date_updated', 'date_updated')
+                ->where('id = (SELECT subscription_id FROM ' . $periodTable . ' WHERE id = :id)')
+                ->andWhere('cancel_at_period_end = 0 AND status_id IN (:active, :failed)')
+                ->setParameter('id', $periodId)
+                ->setParameter('active', Subscriptions::STATUS_ACTIVE)
+                ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
+                ->executeStatement();
+            $claimed = $this->getDb()->createQueryBuilder()->update($this->pt('subscription_period'))
                 ->set('date_last_attempted', ':now')
                 ->set('payment_error', ':error')
                 ->where('id = :id AND date_last_attempted IS NULL')
-                ->andWhere('EXISTS (SELECT 1 FROM ' . $subscriptionTable . ' s WHERE s.id = ' . $periodTable . '.subscription_id AND s.next_billing_date = ' . $periodTable . '.start_date AND s.next_billing_date <= :now AND s.status_id IN (:active, :failed) AND (s.end_date IS NULL OR s.end_date > :now))')
+                ->andWhere('EXISTS (SELECT 1 FROM ' . $subscriptionTable . ' s WHERE s.id = ' . $periodTable . '.subscription_id AND s.next_billing_date = ' . $periodTable . '.start_date AND s.next_billing_date <= :now AND s.status_id IN (:active, :failed) AND s.cancel_at_period_end = 0 AND (s.end_date IS NULL OR s.end_date > :now))')
                 ->setParameter('id', $periodId)
                 ->setParameter('active', Subscriptions::STATUS_ACTIVE)
                 ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
                 ->setParameter('now', $now->format('Y-m-d H:i:s'))
                 ->setParameter('error', 'Payment attempt started; reconcile before retrying if no payment is linked')
                 ->executeStatement() === 1;
+            $this->endTransaction();
+            return $claimed;
+        } catch (\Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
+    }
+
+    public function setCancellation(int $id, bool $scheduled, ?string $reason, \DateTimeInterface $now, bool $immediate = false): bool
+    {
+        $query = $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+            ->set('cancel_at_period_end', ':scheduled')->set('date_updated', ':now')
+            ->where('id = :id AND status_id IN (:active, :failed)')
+            ->setParameter('id', $id)->setParameter('scheduled', $scheduled ? 1 : 0)
+            ->setParameter('now', $now->format('Y-m-d H:i:s'))
+            ->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED);
+        if ($immediate) {
+            $query->set('status_id', ':cancelled')->set('end_date', ':now')->set('cancellation_reason', ':reason')
+                ->setParameter('cancelled', Subscriptions::STATUS_CANCELLED)->setParameter('reason', $reason);
+        } else {
+            $query->andWhere('next_billing_date > :now');
+        }
+        return $query->executeStatement() === 1;
+    }
+
+    public function finishScheduledCancellation(int $id, \DateTimeInterface $expectedDate, \DateTimeInterface $now): bool
+    {
+        return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+            ->set('status_id', ':cancelled')->set('end_date', ':expected_date')->set('date_updated', ':now')
+            ->where('id = :id AND status_id IN (:active, :failed) AND cancel_at_period_end = 1 AND next_billing_date = :expected_date AND next_billing_date <= :now')
+            ->setParameter('id', $id)->setParameter('cancelled', Subscriptions::STATUS_CANCELLED)
+            ->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
+            ->setParameter('expected_date', $expectedDate->format('Y-m-d H:i:s'))->setParameter('now', $now->format('Y-m-d H:i:s'))
+            ->executeStatement() === 1;
     }
 
     public function recordPeriodPaymentError(int $periodId, ?string $error): void
@@ -200,7 +319,7 @@ class SubscriptionsRepository extends DefaultRepository
     {
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
                 ->set('next_billing_date', ':next_date')->set('status_id', ':status')->set('date_updated', ':updated')
-                ->where('id = :id AND next_billing_date = :expected_date AND status_id IN (:active, :failed)')
+                ->where('id = :id AND next_billing_date = :expected_date AND status_id IN (:active, :failed) AND cancel_at_period_end = 0')
                 ->setParameter('id', $subscription->getId())
                 ->setParameter('expected_date', $expectedDate->format('Y-m-d H:i:s'))
                 ->setParameter('next_date', $subscription->getNextBillingDate()->format('Y-m-d H:i:s'))

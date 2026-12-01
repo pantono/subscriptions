@@ -33,6 +33,27 @@ class Subscription implements SavableInterface
     #[OneToOne(targetModel: PaymentMandate::class), FieldName('payment_method_id')]
     private ?PaymentMandate $paymentMethod = null;
     private \DateTimeInterface $nextBillingDate;
+    private bool $cancelAtPeriodEnd = false;
+    private ?string $cancellationReason = null;
+    private ?string $idempotencyKey = null;
+    #[OneToOne(targetModel: SubscriptionType::class), FieldName('scheduled_type_id')]
+    private ?SubscriptionType $scheduledType = null;
+    private ?\DateTimeInterface $scheduledChangeAt = null;
+
+    public function getScheduledType(): ?SubscriptionType { return $this->scheduledType; }
+    public function setScheduledType(?SubscriptionType $type): void { $this->scheduledType = $type; }
+    public function getScheduledChangeAt(): ?\DateTimeInterface { return $this->scheduledChangeAt; }
+    public function setScheduledChangeAt(?\DateTimeInterface $date): void { $this->scheduledChangeAt = $date; }
+
+    public function getIdempotencyKey(): ?string
+    {
+        return $this->idempotencyKey;
+    }
+
+    public function setIdempotencyKey(?string $idempotencyKey): void
+    {
+        $this->idempotencyKey = $idempotencyKey;
+    }
 
     public function getId(): ?int
     {
@@ -152,5 +173,25 @@ class Subscription implements SavableInterface
     public function setNextBillingDate(\DateTimeInterface $nextBillingDate): void
     {
         $this->nextBillingDate = $nextBillingDate;
+    }
+
+    public function isCancelAtPeriodEnd(): bool
+    {
+        return $this->cancelAtPeriodEnd;
+    }
+
+    public function setCancelAtPeriodEnd(bool $cancelAtPeriodEnd): void
+    {
+        $this->cancelAtPeriodEnd = $cancelAtPeriodEnd;
+    }
+
+    public function getCancellationReason(): ?string
+    {
+        return $this->cancellationReason;
+    }
+
+    public function setCancellationReason(?string $cancellationReason): void
+    {
+        $this->cancellationReason = $cancellationReason;
     }
 }
