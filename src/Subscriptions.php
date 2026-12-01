@@ -190,7 +190,6 @@ class Subscriptions
 
     public function saveSubscription(Subscription $subscription): void
     {
-        $this->repository->assertNoPaymentTransaction();
         $previous = $subscription->getId() ? $this->hydrator->lookupRecord(Subscription::class, $subscription->getId()) : null;
         $this->eventHelper->fireEvent(PreSubscriptionSaveEvent::class, $subscription, $previous);
         new BillingSchedule()->validate($subscription);
