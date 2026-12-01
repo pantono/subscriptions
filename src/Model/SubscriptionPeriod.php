@@ -34,6 +34,13 @@ class SubscriptionPeriod implements SavableInterface
     private array $payments = [];
     private ?\DateTimeInterface $dateLastAttempted = null;
     private ?string $paymentError = null;
+    private int $attemptCount = 0;
+    private bool $needsReconciliation = false;
+
+    public function getAttemptCount(): int { return $this->attemptCount; }
+    public function setAttemptCount(int $count): void { $this->attemptCount = $count; }
+    public function needsReconciliation(): bool { return $this->needsReconciliation; }
+    public function setNeedsReconciliation(bool $needsReconciliation): void { $this->needsReconciliation = $needsReconciliation; }
 
     public function getId(): ?int
     {

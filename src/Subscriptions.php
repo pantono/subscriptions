@@ -31,7 +31,11 @@ use Pantono\Customers\Model\Customer;
 use Pantono\Customers\Model\Company;
 use Pantono\Payments\Model\PaymentMandate;
 use Pantono\Subscriptions\Event\SubscriptionPaymentTakenEvent;
+use Pantono\Subscriptions\Event\SubscriptionPaymentFailedEvent;
+use Pantono\Subscriptions\Event\SubscriptionStatusChangedEvent;
 use Pantono\Subscriptions\Model\PlanChangeResult;
+use Pantono\Payments\Exception\ChargeFailedException;
+use Pantono\Payments\Exception\ChargeFailureReason;
 
 class Subscriptions
 {
@@ -40,10 +44,12 @@ class Subscriptions
     public const int STATUS_CANCELLED = 3;
     public const int STATUS_EXPIRED = 4;
     public const int STATUS_PENDING = 5;
+    public const int STATUS_FINAL_PAYMENT_FAILED = 6;
     private SubscriptionsRepository $repository;
     private Hydrator $hydrator;
     private EventHelper $eventHelper;
     private Payments $payments;
+    private array $retryAfterDays = [1, 3];
 
     public function __construct(SubscriptionsRepository $repository, Hydrator $hydrator, EventHelper $eventHelper, Payments $payments)
     {
@@ -51,6 +57,17 @@ class Subscriptions
         $this->hydrator = $hydrator;
         $this->eventHelper = $eventHelper;
         $this->payments = $payments;
+    }
+
+    /** @param int[] $retryAfterDays */
+    public function setRetryAfterDays(array $retryAfterDays): void
+    {
+        foreach ($retryAfterDays as $days) {
+            if (!is_int($days) || $days < 0) {
+                throw new InvalidArgumentException('Retry delays must be nonnegative whole days');
+            }
+        }
+        $this->retryAfterDays = array_values($retryAfterDays);
     }
 
     public function start(SubscriptionType $type, Customer|Company $owner, ?PaymentMandate $mandate, ?DateTimeImmutable $now = null, ?string $idempotencyKey = null): Subscription
@@ -112,8 +129,19 @@ class Subscriptions
                 throw new RuntimeException('Startup payment already claimed');
             }
             $period->setDateLastAttempted($now);
+            $period->setAttemptCount(1);
             try {
                 $payment = $this->payments->getProviderController($mandate->getPaymentGateway())->chargeMandate($mandate, $period->getPriceInPence(), $period->getPaymentDescriptor());
+                if (!$payment->getStatus()->isCompleted() && $payment->getStatus()->isFailed()) {
+                    throw new ChargeFailedException('Payment declined', ChargeFailureReason::DECLINED, $payment);
+                }
+            } catch (ChargeFailedException $e) {
+                if ($e->getReason() === ChargeFailureReason::GATEWAY_ERROR) {
+                    $this->repository->recordPeriodPaymentError($period->getId(), 'Payment outcome requires reconciliation: ' . $e->getMessage());
+                } else {
+                    $this->recordDecline($subscription, $period, $e, $now);
+                }
+                throw $e;
             } catch (\Throwable $e) {
                 $this->repository->recordPeriodPaymentError($period->getId(), 'Payment outcome requires reconciliation: ' . $e->getMessage());
                 throw $e;
@@ -121,6 +149,9 @@ class Subscriptions
             $period->setPaymentError(null);
             $period->setPayments([$payment]);
             $this->saveSubscriptionPeriod($period);
+            if ($period->isPaid()) {
+                $this->repository->resolveAttempt($period->getId(), 1, null, false, null, 0, null, $now);
+            }
         }
         if ($period->isPaid()) {
             $subscription->setStatus($active);
@@ -159,6 +190,7 @@ class Subscriptions
 
     public function saveSubscription(Subscription $subscription): void
     {
+        $this->repository->assertNoPaymentTransaction();
         $previous = $subscription->getId() ? $this->hydrator->lookupRecord(Subscription::class, $subscription->getId()) : null;
         $this->eventHelper->fireEvent(PreSubscriptionSaveEvent::class, $subscription, $previous);
         new BillingSchedule()->validate($subscription);
@@ -172,6 +204,15 @@ class Subscriptions
         $this->repository->saveModel($subscription);
 
         $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
+        $this->fireStatusChanged($subscription, $previous?->getStatus());
+    }
+
+    private function fireStatusChanged(Subscription $subscription, ?SubscriptionStatus $previous): void
+    {
+        $status = $subscription->getStatus();
+        if ($status !== null && $previous?->getId() !== $status->getId()) {
+            $this->eventHelper->fireEvent(SubscriptionStatusChangedEvent::class, [$subscription, $previous, $status]);
+        }
     }
 
     public function changeType(Subscription $current, SubscriptionType $new, ?PaymentMandate $mandate = null, ?DateTimeImmutable $now = null): PlanChangeResult
@@ -209,6 +250,40 @@ class Subscriptions
         $subscription->setDateUpdated($now);
     }
 
+    public function updatePaymentMethod(Subscription $subscription, PaymentMandate $mandate, ?DateTimeImmutable $now = null): void
+    {
+        $this->repository->assertNoPaymentTransaction();
+        $now ??= new DateTimeImmutable();
+        if ($subscription->getId() === null || $mandate->getId() === null || $mandate->getPaymentGateway() === null || $mandate->getStatus()?->isActive() !== true || $mandate->getDeletedAt() !== null || ($mandate->getStartDate() !== null && $mandate->getStartDate() > $now) || ($mandate->getEndDate() !== null && $mandate->getEndDate() <= $now)) {
+            throw new InvalidArgumentException('A saved subscription and active saved payment mandate are required');
+        }
+        $row = $this->repository->lookupRecord(Subscription::class, $subscription->getId());
+        if ($row === null) {
+            throw new InvalidArgumentException('A saved subscription is required');
+        }
+        if ($row['customer_id'] !== null && $mandate->getCustomer()?->getId() !== (int)$row['customer_id']) {
+            throw new InvalidArgumentException('Payment mandate does not belong to the customer');
+        }
+        if (!$this->repository->updatePaymentMethod($subscription->getId(), $mandate->getId(), $now)) {
+            throw new RuntimeException('Subscription payment method cannot be changed in its current state');
+        }
+        $subscription->setPaymentMethod($mandate);
+        if ((int)$row['status_id'] === self::STATUS_PAYMENT_FAILED) {
+            $fresh = $this->hydrator->hydrate(Subscription::class, $this->repository->lookupRecord(Subscription::class, $subscription->getId()));
+            if (!$fresh instanceof Subscription) {
+                throw new RuntimeException('Unable to hydrate subscription');
+            }
+            $this->processSubscription($fresh, $now, null, true);
+            $updated = $this->repository->lookupRecord(Subscription::class, $subscription->getId());
+            if ($updated !== null && (int)$updated['status_id'] === self::STATUS_ACTIVE) {
+                $subscription->setStatus($this->hydrator->lookupRecord(SubscriptionStatus::class, self::STATUS_ACTIVE));
+                $subscription->setNextBillingDate(new DateTimeImmutable($updated['next_billing_date']));
+                $subscription->setFailedAttempts(0);
+                $subscription->setNextRetryAt(null);
+            }
+        }
+    }
+
     private function validateDowngrade(Subscription $current, SubscriptionType $new): void
     {
         new BillingSchedule()->validate($current);
@@ -242,6 +317,7 @@ class Subscriptions
 
     private function changeCancellation(Subscription $subscription, bool $scheduled, ?string $reason, bool $immediate): void
     {
+        $this->repository->assertNoPaymentTransaction();
         if ($subscription->getId() === null) {
             throw new InvalidArgumentException('A saved subscription is required');
         }
@@ -262,6 +338,9 @@ class Subscriptions
             $subscription->setCancellationReason($reason);
         }
         $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
+        if ($immediate) {
+            $this->fireStatusChanged($subscription, $previous?->getStatus());
+        }
     }
 
     public function saveSubscriptionPeriod(SubscriptionPeriod $period): void
@@ -306,8 +385,15 @@ class Subscriptions
         return $this->hydrator->hydrateSet(SubscriptionPeriod::class, $this->repository->getSubscriptionPeriodsByFilter($filter));
     }
 
+    /** @return SubscriptionPeriod[] */
+    public function getPeriodsNeedingReconciliation(): array
+    {
+        return $this->hydrator->hydrateSet(SubscriptionPeriod::class, $this->repository->getPeriodsNeedingReconciliation());
+    }
+
     public function processNewSubscriptionPeriods(?OutputInterface $output = null, ?\DateTimeInterface $now = null): void
     {
+        $this->repository->assertNoPaymentTransaction();
         $now = DateTimeImmutable::createFromInterface($now ?? new DateTimeImmutable());
         $afterId = 0;
         $errors = [];
@@ -332,11 +418,12 @@ class Subscriptions
         }
     }
 
-    private function processSubscription(Subscription $subscription, DateTimeImmutable $now, ?OutputInterface $output): void
+    private function processSubscription(Subscription $subscription, DateTimeImmutable $now, ?OutputInterface $output, bool $ignoreRetryTime = false): void
     {
         new BillingSchedule()->validate($subscription);
         $expectedDate = DateTimeImmutable::createFromInterface($subscription->getNextBillingDate());
         if ($subscription->isCancelAtPeriodEnd() && $expectedDate <= $now && ($subscription->getEndDate() === null || $subscription->getEndDate() >= $expectedDate)) {
+            $fromStatus = $subscription->getStatus();
             $status = $this->hydrator->lookupRecord(SubscriptionStatus::class, self::STATUS_CANCELLED);
             if (!$status instanceof SubscriptionStatus) {
                 throw new RuntimeException('Cancelled subscription status does not exist');
@@ -348,6 +435,7 @@ class Subscriptions
             $this->eventHelper->fireEvent(PreSubscriptionSaveEvent::class, $subscription, $previous);
             if ($this->repository->finishScheduledCancellation($subscription->getId(), $expectedDate, $now)) {
                 $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
+                $this->fireStatusChanged($subscription, $fromStatus);
             }
             return;
         }
@@ -355,9 +443,14 @@ class Subscriptions
         if ($subscription->getEndDate() !== null && $subscription->getEndDate() <= $now) {
             $statusId = self::STATUS_EXPIRED;
         } else {
-            $period = $this->createNewPeriodForSubscription($subscription, $now);
+            $period = $this->createNewPeriodForSubscription($subscription, $now, $ignoreRetryTime);
+            if ($period === null) {
+                return;
+            }
             if ($period->isPaid()) {
                 $subscription->setNextBillingDate($period->getEndDate());
+                $subscription->setFailedAttempts(0);
+                $subscription->setNextRetryAt(null);
             } elseif (!$period->isPendingPaid()) {
                 $statusId = self::STATUS_PAYMENT_FAILED;
                 $output?->writeln('Subscription ' . $subscription->getId() . ': ' . ($period->getPaymentError() ?? 'Payment failed; reconciliation is required before retrying'));
@@ -368,16 +461,26 @@ class Subscriptions
             throw new RuntimeException('Subscription status ' . $statusId . ' does not exist');
         }
         $previous = $this->hydrator->lookupRecord(Subscription::class, $subscription->getId());
+        $fromStatus = $subscription->getStatus();
         $subscription->setStatus($status);
         $subscription->setDateUpdated($now);
         $this->eventHelper->fireEvent(PreSubscriptionSaveEvent::class, $subscription, $previous);
         (new BillingSchedule())->validate($subscription);
         if ($this->repository->saveRenewalSubscription($subscription, $expectedDate)) {
             $this->eventHelper->fireEvent(PostSubscriptionSaveEvent::class, $subscription, $previous);
+            $this->fireStatusChanged($subscription, $fromStatus);
+            if (isset($period) && $period->isPaid() && $period->getPriceInPence() > 0) {
+                foreach (array_reverse($period->getPayments()) as $payment) {
+                    if ($payment->getStatus()->isCompleted()) {
+                        $this->eventHelper->fireEvent(SubscriptionPaymentTakenEvent::class, [$subscription, $period, $payment]);
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    private function createNewPeriodForSubscription(Subscription &$subscription, ?\DateTimeInterface $now = null): SubscriptionPeriod
+    private function createNewPeriodForSubscription(Subscription &$subscription, ?\DateTimeInterface $now = null, bool $ignoreRetryTime = false): ?SubscriptionPeriod
     {
         new BillingSchedule()->validate($subscription);
         if ($subscription->getId() === null) {
@@ -422,8 +525,14 @@ class Subscriptions
         if (!$prepared || !$period instanceof SubscriptionPeriod) {
             throw new RuntimeException('Renewal state changed during processing');
         }
-        if ($period->getPriceInPence() === 0 || $period->getPayments() !== [] || $period->getDateLastAttempted() !== null) {
+        if ($period->getPriceInPence() === 0 || $period->isPaid()) {
+            if ($period->needsReconciliation()) {
+                $this->repository->resolveAttempt($period->getId(), $period->getAttemptCount(), null, false, null, 0, null, $now);
+            }
             return $period;
+        }
+        if ($period->needsReconciliation()) {
+            return null;
         }
         $mandate = $subscription->getPaymentMethod();
         if ($mandate === null) {
@@ -432,22 +541,77 @@ class Subscriptions
             return $period;
         }
         $attempted = $now;
-        if (!$this->repository->claimPeriodPayment($period->getId(), $attempted)) {
-            return $this->loadRenewalPeriod($subscription) ?? $period;
+        $attempt = $period->getAttemptCount() + 1;
+        if (!$this->repository->claimPeriodPayment($period->getId(), $attempt, $attempted, $ignoreRetryTime)) {
+            return null;
         }
         $period->setDateLastAttempted($attempted);
+        $period->setAttemptCount($attempt);
         try {
             $controller = $this->payments->getProviderController($mandate->getPaymentGateway());
             $payment = $controller->chargeMandate($mandate, $period->getPriceInPence(), $period->getPaymentDescriptor());
+            if (!$payment->getStatus()->isCompleted() && $payment->getStatus()->isFailed()) {
+                throw new ChargeFailedException('Payment declined', ChargeFailureReason::DECLINED, $payment);
+            }
+        } catch (ChargeFailedException $e) {
+            if ($e->getReason() === ChargeFailureReason::GATEWAY_ERROR) {
+                $this->recordUnknownOutcome($subscription, $period, $e->getMessage(), $now);
+            } else {
+                $this->recordDecline($subscription, $period, $e, $now);
+            }
+            return null;
         } catch (\Throwable $e) {
-            $period->setPaymentError('Payment outcome requires reconciliation: ' . $e->getMessage());
-            $this->repository->recordPeriodPaymentError($period->getId(), $period->getPaymentError());
-            return $period;
+            $this->recordUnknownOutcome($subscription, $period, $e->getMessage(), $now);
+            return null;
         }
         $period->setPaymentError(null);
-        $period->setPayments([$payment]);
+        $period->addPayment($payment);
         $this->saveSubscriptionPeriod($period);
+        if (!$period->isPaid()) {
+            $this->recordUnknownOutcome($subscription, $period, 'payment not completed', $now);
+            return null;
+        }
+        $this->repository->resolveAttempt($period->getId(), $attempt, null, false, null, 0, null, $now);
         return $period;
+    }
+
+    private function recordUnknownOutcome(Subscription $subscription, SubscriptionPeriod $period, string $message, DateTimeImmutable $now): void
+    {
+        $previous = $subscription->getStatus();
+        if ($this->repository->resolveAttempt($period->getId(), $period->getAttemptCount(), 'Payment outcome requires reconciliation: ' . $message, true, self::STATUS_PAYMENT_FAILED, $subscription->getFailedAttempts(), null, $now)) {
+            $this->refreshResolvedStatus($subscription, $previous);
+        }
+    }
+
+    private function refreshResolvedStatus(Subscription $subscription, ?SubscriptionStatus $previous): void
+    {
+        $row = $this->repository->lookupRecord(Subscription::class, $subscription->getId());
+        $status = $row === null ? null : $this->hydrator->lookupRecord(SubscriptionStatus::class, (int)$row['status_id']);
+        if ($status instanceof SubscriptionStatus) {
+            $subscription->setStatus($status);
+            $subscription->setFailedAttempts((int)$row['failed_attempts']);
+            $subscription->setNextRetryAt($row['next_retry_at'] === null ? null : new DateTimeImmutable($row['next_retry_at']));
+            $subscription->setEndDate($row['end_date'] === null ? null : new DateTimeImmutable($row['end_date']));
+            $this->fireStatusChanged($subscription, $previous);
+        }
+    }
+
+    private function recordDecline(Subscription $subscription, SubscriptionPeriod $period, ChargeFailedException $e, DateTimeImmutable $now): void
+    {
+        if ($e->getPayment() !== null) {
+            $period->addPayment($e->getPayment());
+            $this->saveSubscriptionPeriod($period);
+        }
+        $failures = $subscription->getFailedAttempts() + 1;
+        $delay = $this->retryAfterDays[$failures - 1] ?? null;
+        $retryAt = $delay === null ? null : $now->modify('+' . $delay . ' days');
+        $previous = $subscription->getStatus();
+        if ($this->repository->resolveAttempt($period->getId(), $period->getAttemptCount(), $e->getMessage(), false, $retryAt === null ? self::STATUS_FINAL_PAYMENT_FAILED : self::STATUS_PAYMENT_FAILED, $failures, $retryAt, $now)) {
+            $period->setPaymentError($e->getMessage());
+            $period->setNeedsReconciliation(false);
+            $this->refreshResolvedStatus($subscription, $previous);
+            $this->eventHelper->fireEvent(SubscriptionPaymentFailedEvent::class, [$subscription, $period, $e->getPayment(), $e->getReason(), $e->getMessage(), $period->getAttemptCount(), $retryAt, $retryAt === null]);
+        }
     }
 
     private function loadRenewalPeriod(Subscription $subscription): ?SubscriptionPeriod

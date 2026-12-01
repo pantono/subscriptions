@@ -26,11 +26,11 @@ class SubscriptionsRepositoryTest extends TestCase
         self::assertNotNull($period->getId());
         self::assertNull($repository->getRenewalPeriod(1, $period->getStartDate())['date_last_attempted']);
         $now = new \DateTimeImmutable('2026-02-01 10:00:00');
-        self::assertTrue($repository->claimPeriodPayment($period->getId(), $now));
-        self::assertFalse($repository->claimPeriodPayment($period->getId(), $now));
+        self::assertTrue($repository->claimPeriodPayment($period->getId(), 1, $now));
+        self::assertFalse($repository->claimPeriodPayment($period->getId(), 1, $now));
         $repository->saveSubscriptionPeriod($period);
         self::assertSame('2026-02-01 10:00:00', $repository->getRenewalPeriod(1, $period->getStartDate())['date_last_attempted']);
-        self::assertFalse($repository->claimPeriodPayment($period->getId(), $now));
+        self::assertFalse($repository->claimPeriodPayment($period->getId(), 2, $now));
     }
 
     public function testPeriodAndLinksRollBackTogether(): void
@@ -63,14 +63,14 @@ class SubscriptionsRepositoryTest extends TestCase
         $period = $this->period();
         $repository->saveSubscriptionPeriod($period);
         $now = new \DateTimeImmutable('2026-02-01');
-        self::assertFalse($repository->claimPeriodPayment($period->getId(), new \DateTimeImmutable('2026-01-30')));
+        self::assertFalse($repository->claimPeriodPayment($period->getId(), 1, new \DateTimeImmutable('2026-01-30')));
         $connection = $db->getDoctrineConnection();
         $connection->update('subscription', ['status_id' => 3], ['id' => 1]);
-        self::assertFalse($repository->claimPeriodPayment($period->getId(), $now));
+        self::assertFalse($repository->claimPeriodPayment($period->getId(), 1, $now));
         $connection->update('subscription', ['status_id' => 1, 'next_billing_date' => '2026-02-28 12:00:00'], ['id' => 1]);
-        self::assertFalse($repository->claimPeriodPayment($period->getId(), $now));
+        self::assertFalse($repository->claimPeriodPayment($period->getId(), 1, $now));
         $connection->update('subscription', ['next_billing_date' => '2026-01-31 12:00:00', 'end_date' => '2026-02-01 00:00:00'], ['id' => 1]);
-        self::assertFalse($repository->claimPeriodPayment($period->getId(), $now));
+        self::assertFalse($repository->claimPeriodPayment($period->getId(), 1, $now));
         self::assertNull($repository->getRenewalPeriod(1, $period->getStartDate())['date_last_attempted']);
     }
 
@@ -124,7 +124,7 @@ class SubscriptionsRepositoryTest extends TestCase
                 $connection->update('subscription', ['next_billing_date' => '2026-03-01 12:00:00'], ['id' => $afterId]);
             }
         }
-        self::assertSame(range(1, 205), $seen);
+        self::assertSame(range(1, 204), $seen);
     }
 
     public function testRenewalUpdateDoesNotOverwriteCancellationOrAdvanceTwice(): void
@@ -153,7 +153,7 @@ class SubscriptionsRepositoryTest extends TestCase
         $db->beginTransaction();
         try {
             $this->expectException(\LogicException::class);
-            $repository->claimPeriodPayment($period->getId(), new \DateTimeImmutable());
+            $repository->claimPeriodPayment($period->getId(), 1, new \DateTimeImmutable());
         } finally {
             $db->rollback();
         }

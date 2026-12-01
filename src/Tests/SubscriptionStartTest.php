@@ -26,6 +26,54 @@ use Symfony\Component\EventDispatcher\EventDispatcher;
 
 class SubscriptionStartTest extends TestCase
 {
+    public function testGatewayErrorOnStartupIsUnknownAndNotRetried(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::once())->method('chargeMandate')->willThrowException(new \Pantono\Payments\Exception\ChargeFailedException('timeout', \Pantono\Payments\Exception\ChargeFailureReason::GATEWAY_ERROR));
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        $dispatcher = new EventDispatcher();
+        $events = [];
+        $dispatcher->addListener(\Pantono\Subscriptions\Event\SubscriptionPaymentFailedEvent::class, function ($event) use (&$events): void { $events[] = $event; });
+        [$service, $db, $type, $customer] = $this->setupStart(100, $payments, $dispatcher);
+        $mandate = new PaymentMandate();
+        $mandate->setId(1); $mandate->setCustomer($customer); $mandate->setPaymentGateway(new PaymentGateway());
+        $status = new PaymentMandateStatus(); $status->setActive(true); $mandate->setStatus($status);
+        try {
+            $service->start($type, $customer, $mandate, new \DateTimeImmutable('2026-01-31'), 'gateway');
+            self::fail('Expected gateway error');
+        } catch (\Pantono\Payments\Exception\ChargeFailedException $e) {
+            self::assertSame('timeout', $e->getMessage());
+        }
+        $service->start($type, $customer, $mandate, null, 'gateway');
+        $connection = $db->getDoctrineConnection();
+        self::assertSame([], $events);
+        self::assertSame(1, (int)$connection->fetchOne('SELECT needs_reconciliation FROM subscription_period'));
+        self::assertSame(0, (int)$connection->fetchOne('SELECT failed_attempts FROM subscription'));
+        self::assertNull($connection->fetchOne('SELECT next_retry_at FROM subscription'));
+    }
+    public function testDeclinedStartupSchedulesRetryAndRethrows(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::once())->method('chargeMandate')->willThrowException(new \Pantono\Payments\Exception\ChargeFailedException('Declined', \Pantono\Payments\Exception\ChargeFailureReason::DECLINED));
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        [$service, $db, $type, $customer] = $this->setupStart(100, $payments);
+        $mandate = new PaymentMandate();
+        $mandate->setId(1); $mandate->setCustomer($customer); $mandate->setPaymentGateway(new PaymentGateway());
+        $status = new PaymentMandateStatus(); $status->setActive(true); $mandate->setStatus($status);
+        try {
+            $service->start($type, $customer, $mandate, new \DateTimeImmutable('2026-01-31'), 'declined');
+            self::fail('Expected decline');
+        } catch (\Pantono\Payments\Exception\ChargeFailedException $e) {
+            self::assertSame('Declined', $e->getMessage());
+        }
+        $connection = $db->getDoctrineConnection();
+        self::assertSame(2, (int)$connection->fetchOne('SELECT status_id FROM subscription'));
+        self::assertSame('2026-02-01 00:00:00', $connection->fetchOne('SELECT next_retry_at FROM subscription'));
+        self::assertSame('Declined', $connection->fetchOne('SELECT payment_error FROM subscription_period'));
+        self::assertSame(0, (int)$connection->fetchOne('SELECT needs_reconciliation FROM subscription_period'));
+    }
     public function testCompletedPaymentActivatesAndEmitsEvent(): void
     {
         $status = new PaymentStatus();
@@ -100,11 +148,15 @@ class SubscriptionStartTest extends TestCase
         require_once __DIR__ . '/../../migrations/20261201130000_subscription_cancellation.php';
         require_once __DIR__ . '/../../migrations/20261201140000_subscription_start.php';
         require_once __DIR__ . '/../../migrations/20261201150000_subscription_scheduled_change.php';
+        require_once __DIR__ . '/../../migrations/20261201160000_subscription_payment_retry.php';
         $adapter = new SQLiteAdapter(['adapter' => 'sqlite', 'connection' => $connection->getNativeConnection()], null, new NullOutput());
         foreach ([new \SubscriptionsMigration('test', 20170300100001), new \SubscriptionCancellation('test', 20261201130000), new \SubscriptionStart('test', 20261201140000), new \SubscriptionScheduledChange('test', 20261201150000)] as $migration) {
             $migration->setAdapter($adapter);
             $migration->change();
         }
+        $retryMigration = new \SubscriptionPaymentRetry('test', 20261201160000);
+        $retryMigration->setAdapter($adapter);
+        $retryMigration->up();
         $connection->insert('customer', ['id' => 1]);
         $connection->insert('payment_mandate', ['id' => 1]);
         $connection->insert('subscription_type', ['id' => 1, 'name' => 'Plan', 'description' => '', 'allow_customer' => 1, 'allow_company' => 1, 'price_in_pence' => $price, 'active' => 1, 'billing_interval_unit' => 'month', 'billing_interval_count' => 1, 'metadata' => '{}']);

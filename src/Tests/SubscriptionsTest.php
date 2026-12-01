@@ -29,6 +29,131 @@ require_once __DIR__ . '/TestDatabase.php';
 
 class SubscriptionsTest extends TestCase
 {
+    public function testGatewayErrorsRequireReconciliationWithoutFailureEvent(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::once())->method('chargeMandate')->willThrowException(new \Pantono\Payments\Exception\ChargeFailedException('timeout', \Pantono\Payments\Exception\ChargeFailureReason::GATEWAY_ERROR));
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        $dispatcher = new EventDispatcher();
+        $events = [];
+        $dispatcher->addListener(\Pantono\Subscriptions\Event\SubscriptionPaymentFailedEvent::class, function ($event) use (&$events): void { $events[] = $event; });
+        [$service, $connection] = $this->service($this->subscriptionWithMandate(), $payments, $dispatcher);
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-01'));
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-05'));
+        self::assertSame([], $events);
+        self::assertSame(1, (int)$connection->fetchOne('SELECT needs_reconciliation FROM subscription_period'));
+        self::assertSame(0, (int)$connection->fetchOne('SELECT failed_attempts FROM subscription'));
+        self::assertNull($connection->fetchOne('SELECT next_retry_at FROM subscription'));
+    }
+
+    public function testDeclineEventsDescribeEachCommittedAttempt(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::exactly(3))->method('chargeMandate')->willThrowException(new \Pantono\Payments\Exception\ChargeFailedException('Declined', \Pantono\Payments\Exception\ChargeFailureReason::INSUFFICIENT_FUNDS));
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        $dispatcher = new EventDispatcher();
+        $events = [];
+        $dispatcher->addListener(\Pantono\Subscriptions\Event\SubscriptionPaymentFailedEvent::class, function ($event) use (&$events, &$connection): void {
+            self::assertFalse($connection->isTransactionActive());
+            self::assertSame($event->getAttempt(), (int)$connection->fetchOne('SELECT failed_attempts FROM subscription'));
+            $events[] = $event;
+        });
+        [$service, $connection] = $this->service($this->subscriptionWithMandate(), $payments, $dispatcher);
+        foreach (['2026-02-01', '2026-02-02', '2026-02-05', '2026-02-06'] as $date) {
+            $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable($date));
+        }
+        self::assertCount(3, $events);
+        foreach ($events as $index => $event) {
+            self::assertSame($index + 1, $event->getAttempt());
+            self::assertSame(\Pantono\Payments\Exception\ChargeFailureReason::INSUFFICIENT_FUNDS, $event->getReason());
+            self::assertSame(['2026-02-02', '2026-02-05', null][$index], $event->getNextRetryAt()?->format('Y-m-d'));
+            self::assertSame($index === 2, $event->isFinal());
+        }
+    }
+    public function testReplacingCardRetriesFailedPeriodImmediately(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::exactly(2))->method('chargeMandate')->willReturnCallback(function ($chargedMandate) use (&$calls, &$service, &$subscription, &$mandate) {
+            if (($calls = ($calls ?? 0) + 1) === 1) {
+                throw new \Pantono\Payments\Exception\ChargeFailedException('Declined', \Pantono\Payments\Exception\ChargeFailureReason::DECLINED);
+            }
+            self::assertSame($mandate, $chargedMandate);
+            $service->updatePaymentMethod($subscription, $mandate, new \DateTimeImmutable('2026-02-01 01:00:00'));
+            return $this->payment('paid');
+        });
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        $subscription = $this->subscriptionWithMandate();
+        $mandate = new PaymentMandate();
+        $mandate->setId(2); $mandate->setPaymentGateway(new PaymentGateway());
+        $status = new \Pantono\Payments\Model\PaymentMandateStatus(); $status->setActive(true); $mandate->setStatus($status);
+        [$service, $connection] = $this->service($subscription, $payments);
+        $connection->insert('payment_mandate', ['id' => 2]);
+        $connection->insert('payment', ['id' => 1]);
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-01'));
+        $subscription->setPaymentMethod($mandate);
+        $service->updatePaymentMethod($subscription, $mandate, new \DateTimeImmutable('2026-02-01 01:00:00'));
+        self::assertSame(1, (int)$connection->fetchOne('SELECT status_id FROM subscription'));
+        self::assertSame(2, (int)$connection->fetchOne('SELECT attempt_count FROM subscription_period'));
+        self::assertSame('2026-02-28 12:00:00', $connection->fetchOne('SELECT next_billing_date FROM subscription'));
+        self::assertSame(2, (int)$connection->fetchOne('SELECT payment_method_id FROM subscription'));
+    }
+    public function testDeclinesRetryAtConfiguredIntervalsAndBecomeFinal(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::exactly(3))->method('chargeMandate')->willThrowException(new \Pantono\Payments\Exception\ChargeFailedException('Declined', \Pantono\Payments\Exception\ChargeFailureReason::DECLINED));
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        [$service, $connection] = $this->service($this->subscriptionWithMandate(), $payments);
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-01'));
+        self::assertSame('2026-02-02 00:00:00', $connection->fetchOne('SELECT next_retry_at FROM subscription'));
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-01 23:59:59'));
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-02'));
+        self::assertSame('2026-02-05 00:00:00', $connection->fetchOne('SELECT next_retry_at FROM subscription'));
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-05'));
+        $row = $connection->fetchAssociative('SELECT * FROM subscription');
+        self::assertSame(6, (int)$row['status_id']);
+        self::assertSame(3, (int)$row['failed_attempts']);
+        self::assertNull($row['next_retry_at']);
+        self::assertSame('2026-02-05 00:00:00', $row['end_date']);
+        self::assertSame(3, (int)$connection->fetchOne('SELECT attempt_count FROM subscription_period'));
+    }
+
+    public function testRetrySuccessResetsFailureAndAdvancesOnePeriod(): void
+    {
+        $provider = $this->createMock(AbstractProvider::class);
+        $provider->expects(self::exactly(2))->method('chargeMandate')->willReturnCallback(function () use (&$calls) {
+            if (($calls = ($calls ?? 0) + 1) === 1) {
+                throw new \Pantono\Payments\Exception\ChargeFailedException('Declined', \Pantono\Payments\Exception\ChargeFailureReason::DECLINED);
+            }
+            return $this->payment('paid');
+        });
+        $payments = $this->createStub(Payments::class);
+        $payments->method('getProviderController')->willReturn($provider);
+        $dispatcher = new EventDispatcher();
+        $taken = [];
+        $statuses = [];
+        $dispatcher->addListener(\Pantono\Subscriptions\Event\SubscriptionPaymentTakenEvent::class, function ($event) use (&$taken, &$connection): void {
+            self::assertFalse($connection->isTransactionActive());
+            $taken[] = $event;
+        });
+        $dispatcher->addListener(\Pantono\Subscriptions\Event\SubscriptionStatusChangedEvent::class, function ($event) use (&$statuses): void {
+            $statuses[] = [$event->getFromStatus()?->getId(), $event->getToStatus()->getId()];
+        });
+        [$service, $connection] = $this->service($this->subscriptionWithMandate(), $payments, $dispatcher);
+        $connection->insert('payment', ['id' => 1]);
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-01'));
+        $service->processNewSubscriptionPeriods(null, new \DateTimeImmutable('2026-02-02'));
+        self::assertCount(1, $taken);
+        self::assertSame([[1, 2], [2, 1]], $statuses);
+        $row = $connection->fetchAssociative('SELECT * FROM subscription');
+        self::assertSame(1, (int)$row['status_id']);
+        self::assertSame(0, (int)$row['failed_attempts']);
+        self::assertNull($row['next_retry_at']);
+        self::assertSame('2026-02-28 12:00:00', $row['next_billing_date']);
+    }
     public function testPaymentDescriptor(): void
     {
         $period = new SubscriptionPeriod();
@@ -81,7 +206,10 @@ class SubscriptionsTest extends TestCase
         $payments = $this->createStub(Payments::class);
         $payments->method('getProviderController')->willReturn($provider);
         $payments->method('getPaymentById')->willReturn($payment);
-        [$service, $connection] = $this->service($subscription, $payments);
+        $dispatcher = new EventDispatcher();
+        $events = [];
+        $dispatcher->addListener(\Pantono\Subscriptions\Event\SubscriptionPaymentTakenEvent::class, function ($event) use (&$events): void { $events[] = $event; });
+        [$service, $connection] = $this->service($subscription, $payments, $dispatcher);
         $connection->insert('payment', ['id' => 1]);
         $now = new \DateTimeImmutable('2026-02-01');
         $service->processNewSubscriptionPeriods(null, $now);
@@ -93,6 +221,9 @@ class SubscriptionsTest extends TestCase
         self::assertSame(2, (int)$connection->fetchOne('SELECT status_id FROM subscription'));
         $payment->setStatus($this->payment('paid')->getStatus());
         $service->processNewSubscriptionPeriods(null, $now);
+        $service->processNewSubscriptionPeriods(null, $now);
+        self::assertCount(1, $events);
+        self::assertSame($payment, $events[0]->getPayment());
         self::assertSame('2026-02-28 12:00:00', $connection->fetchOne('SELECT next_billing_date FROM subscription'));
         self::assertSame(1, (int)$connection->fetchOne('SELECT status_id FROM subscription'));
     }
@@ -113,6 +244,8 @@ class SubscriptionsTest extends TestCase
         self::assertSame(2, (int)$connection->fetchOne('SELECT status_id FROM subscription WHERE id = 1'));
         self::assertSame('2026-02-28 12:00:00', $connection->fetchOne('SELECT next_billing_date FROM subscription WHERE id = 2'));
         self::assertStringContainsString('Gateway timed out', $connection->fetchOne('SELECT payment_error FROM subscription_period WHERE subscription_id = 1'));
+        self::assertSame(1, (int)$connection->fetchOne('SELECT needs_reconciliation FROM subscription_period WHERE subscription_id = 1'));
+        self::assertNull($connection->fetchOne('SELECT next_retry_at FROM subscription WHERE id = 1'));
         $service->processNewSubscriptionPeriods(null, $now);
         self::assertSame(2, (int)$connection->fetchOne('SELECT COUNT(*) FROM subscription_period'));
     }
@@ -310,6 +443,8 @@ class SubscriptionsTest extends TestCase
                 $subscription = clone $template;
                 $subscription->setId((int)$row['id']);
                 $subscription->setPriceInPence((int)$row['price_in_pence']);
+                $subscription->setFailedAttempts((int)$row['failed_attempts']);
+                $subscription->setNextRetryAt($row['next_retry_at'] === null ? null : new \DateTimeImmutable($row['next_retry_at']));
                 $subscription->setNextBillingDate(new \DateTimeImmutable($row['next_billing_date']));
                 $status = new SubscriptionStatus();
                 $status->setId((int)$row['status_id']);
@@ -324,6 +459,8 @@ class SubscriptionsTest extends TestCase
             $period->setPriceInPence((int)$row['price_in_pence']);
             $period->setDateLastAttempted($row['date_last_attempted'] === null ? null : new \DateTimeImmutable($row['date_last_attempted']));
             $period->setPaymentError($row['payment_error']);
+            $period->setAttemptCount((int)$row['attempt_count']);
+            $period->setNeedsReconciliation((bool)$row['needs_reconciliation']);
             return $period;
         };
         $hydrator = $this->createStub(Hydrator::class);

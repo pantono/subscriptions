@@ -14,6 +14,17 @@ use Pantono\Subscriptions\Filter\SubscriptionTypeFilter;
 class SubscriptionsRepository extends DefaultRepository
 {
 
+    public function updatePaymentMethod(int $id, int $mandateId, \DateTimeInterface $now): bool
+    {
+        return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+            ->set('payment_method_id', ':mandate')->set('date_updated', ':now')
+            ->where('id = :id AND status_id IN (:active, :failed)')
+            ->setParameter('id', $id)->setParameter('mandate', $mandateId)
+            ->setParameter('now', $now->format('Y-m-d H:i:s'))
+            ->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
+            ->executeStatement() === 1;
+    }
+
     public function setScheduledChange(int $id, int $typeId, int $currentTypeId, int $price, \DateTimeInterface $date, \DateTimeInterface $now): bool
     {
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
@@ -82,8 +93,8 @@ class SubscriptionsRepository extends DefaultRepository
     {
         $this->assertNoPaymentTransaction();
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription_period'))
-            ->set('date_last_attempted', ':now')->set('payment_error', ':error')
-            ->where('id = :id AND date_last_attempted IS NULL')
+            ->set('date_last_attempted', ':now')->set('payment_error', ':error')->set('attempt_count', '1')->set('needs_reconciliation', 'TRUE')
+            ->where('id = :id AND attempt_count = 0 AND needs_reconciliation = FALSE')
             ->setParameter('id', $periodId)->setParameter('now', $now->format('Y-m-d H:i:s'))
             ->setParameter('error', 'Payment attempt started; reconcile before retrying if no payment is linked')
             ->executeStatement() === 1;
@@ -185,7 +196,7 @@ class SubscriptionsRepository extends DefaultRepository
                     throw new \InvalidArgumentException('A saved renewal identity cannot be changed');
                 }
                 $data = $period->getAllData();
-                unset($data['date_last_attempted']);
+                unset($data['date_last_attempted'], $data['attempt_count'], $data['needs_reconciliation']);
                 $this->getDb()->update($this->pt('subscription_period'), $data, ['id' => $previousId]);
                 $period->setDateLastAttempted($current['date_last_attempted'] === null ? null : new \DateTimeImmutable($current['date_last_attempted']));
             }
@@ -215,8 +226,7 @@ class SubscriptionsRepository extends DefaultRepository
     {
         $select = $this->getDb()->select('s.*')->from($this->pt('subscription'), 's')
             ->andWhere('s.id > :after_id')
-            ->andWhere('s.status_id IN (:active, :failed)')
-            ->andWhere('(s.next_billing_date <= :now OR s.end_date <= :now)')
+            ->andWhere('((s.status_id = :active AND (s.next_billing_date <= :now OR s.end_date <= :now)) OR (s.status_id = :failed AND (s.next_retry_at <= :now OR s.end_date <= :now OR (s.cancel_at_period_end = TRUE AND s.next_billing_date <= :now) OR EXISTS (SELECT 1 FROM ' . $this->pt('subscription_period') . ' p JOIN ' . $this->pt('subscription_period_payment') . ' pp ON pp.period_id = p.id WHERE p.subscription_id = s.id AND p.start_date = s.next_billing_date AND p.needs_reconciliation = TRUE))))')
             ->setParameter('after_id', $afterId)
             ->setParameter('active', Subscriptions::STATUS_ACTIVE)
             ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
@@ -246,7 +256,7 @@ class SubscriptionsRepository extends DefaultRepository
         return array_map(static fn(array $row): int => (int)$row['payment_id'], $rows);
     }
 
-    public function claimPeriodPayment(int $periodId, \DateTimeInterface $now): bool
+    public function claimPeriodPayment(int $periodId, int $attempt, \DateTimeInterface $now, bool $ignoreRetryTime = false): bool
     {
         if ($this->getDb()->getDoctrineConnection()->isTransactionActive()) {
             throw new \LogicException('Renewal payments must run outside an enclosing database transaction');
@@ -266,9 +276,11 @@ class SubscriptionsRepository extends DefaultRepository
             $claimed = $this->getDb()->createQueryBuilder()->update($this->pt('subscription_period'))
                 ->set('date_last_attempted', ':now')
                 ->set('payment_error', ':error')
-                ->where('id = :id AND date_last_attempted IS NULL')
-                ->andWhere('EXISTS (SELECT 1 FROM ' . $subscriptionTable . ' s WHERE s.id = ' . $periodTable . '.subscription_id AND s.next_billing_date = ' . $periodTable . '.start_date AND s.next_billing_date <= :now AND s.status_id IN (:active, :failed) AND s.cancel_at_period_end = FALSE AND (s.end_date IS NULL OR s.end_date > :now))')
+                ->set('attempt_count', ':attempt')->set('needs_reconciliation', 'TRUE')
+                ->where('id = :id AND attempt_count = :previous_attempt AND needs_reconciliation = FALSE')
+                ->andWhere('EXISTS (SELECT 1 FROM ' . $subscriptionTable . ' s WHERE s.id = ' . $periodTable . '.subscription_id AND s.next_billing_date = ' . $periodTable . '.start_date AND s.next_billing_date <= :now AND (s.status_id = :active OR (s.status_id = :failed AND ' . ($ignoreRetryTime ? 's.next_retry_at IS NOT NULL' : 's.next_retry_at <= :now') . ')) AND s.cancel_at_period_end = FALSE AND (s.end_date IS NULL OR s.end_date > :now))')
                 ->setParameter('id', $periodId)
+                ->setParameter('attempt', $attempt)->setParameter('previous_attempt', $attempt - 1)
                 ->setParameter('active', Subscriptions::STATUS_ACTIVE)
                 ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
                 ->setParameter('now', $now->format('Y-m-d H:i:s'))
@@ -315,15 +327,55 @@ class SubscriptionsRepository extends DefaultRepository
         $this->getDb()->update($this->pt('subscription_period'), ['payment_error' => $error], ['id' => $periodId]);
     }
 
+    /** @return array<int, array<string, mixed>> */
+    public function getPeriodsNeedingReconciliation(): array
+    {
+        return $this->getDb()->fetchAll($this->getDb()->select('p.*')->from($this->pt('subscription_period'), 'p')->where('p.needs_reconciliation = TRUE'));
+    }
+
+    public function resolveAttempt(int $periodId, int $attempt, ?string $error, bool $reconcile, ?int $status, int $failedAttempts, ?\DateTimeInterface $retryAt, \DateTimeInterface $now): bool
+    {
+        $this->beginTransaction();
+        try {
+            $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+                ->set('date_updated', 'date_updated')
+                ->where('id = (SELECT subscription_id FROM ' . $this->pt('subscription_period') . ' WHERE id = :id)')
+                ->setParameter('id', $periodId)->executeStatement();
+            $period = $this->getDb()->createQueryBuilder()->update($this->pt('subscription_period'))
+                ->set('payment_error', ':error')->set('needs_reconciliation', ':reconcile')
+                ->where('id = :id AND attempt_count = :attempt AND needs_reconciliation = TRUE')
+                ->setParameter('error', $error)->setParameter('reconcile', $reconcile, ParameterType::BOOLEAN)
+                ->setParameter('id', $periodId)->setParameter('attempt', $attempt)->executeStatement();
+            if ($period === 1 && $status !== null) {
+                $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
+                    ->set('status_id', ':status')->set('failed_attempts', ':failures')->set('next_retry_at', ':retry')
+                    ->set('date_updated', ':now')
+                    ->set('end_date', $status === Subscriptions::STATUS_FINAL_PAYMENT_FAILED ? ':now' : 'end_date')
+                    ->where('id = (SELECT subscription_id FROM ' . $this->pt('subscription_period') . ' WHERE id = :period) AND status_id IN (:pending, :active, :failed)')
+                    ->setParameter('status', $status)->setParameter('failures', $failedAttempts)
+                    ->setParameter('retry', $retryAt?->format('Y-m-d H:i:s'))->setParameter('now', $now->format('Y-m-d H:i:s'))
+                    ->setParameter('period', $periodId)->setParameter('pending', Subscriptions::STATUS_PENDING)
+                    ->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)->executeStatement();
+            }
+            $this->endTransaction();
+            return $period === 1;
+        } catch (\Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
+    }
+
     public function saveRenewalSubscription(Subscription $subscription, \DateTimeInterface $expectedDate): bool
     {
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
                 ->set('next_billing_date', ':next_date')->set('status_id', ':status')->set('date_updated', ':updated')
+                ->set('failed_attempts', ':failures')->set('next_retry_at', ':retry')
                 ->where('id = :id AND next_billing_date = :expected_date AND status_id IN (:active, :failed) AND cancel_at_period_end = FALSE')
                 ->setParameter('id', $subscription->getId())
                 ->setParameter('expected_date', $expectedDate->format('Y-m-d H:i:s'))
                 ->setParameter('next_date', $subscription->getNextBillingDate()->format('Y-m-d H:i:s'))
                 ->setParameter('status', $subscription->getStatus()->getId())
+                ->setParameter('failures', $subscription->getFailedAttempts())->setParameter('retry', $subscription->getNextRetryAt()?->format('Y-m-d H:i:s'))
                 ->setParameter('updated', $subscription->getDateUpdated()->format('Y-m-d H:i:s'))
                 ->setParameter('active', Subscriptions::STATUS_ACTIVE)
                 ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)

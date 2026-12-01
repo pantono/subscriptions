@@ -39,6 +39,13 @@ class Subscription implements SavableInterface
     #[OneToOne(targetModel: SubscriptionType::class), FieldName('scheduled_type_id')]
     private ?SubscriptionType $scheduledType = null;
     private ?\DateTimeInterface $scheduledChangeAt = null;
+    private int $failedAttempts = 0;
+    private ?\DateTimeInterface $nextRetryAt = null;
+
+    public function getFailedAttempts(): int { return $this->failedAttempts; }
+    public function setFailedAttempts(int $attempts): void { $this->failedAttempts = $attempts; }
+    public function getNextRetryAt(): ?\DateTimeInterface { return $this->nextRetryAt; }
+    public function setNextRetryAt(?\DateTimeInterface $date): void { $this->nextRetryAt = $date; }
 
     public function getScheduledType(): ?SubscriptionType { return $this->scheduledType; }
     public function setScheduledType(?SubscriptionType $type): void { $this->scheduledType = $type; }
