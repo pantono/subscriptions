@@ -18,7 +18,7 @@ final class SubscriptionRenewalSafety extends BasePantonoMigration
             $table->addColumn('date_last_attempted', 'datetime', ['null' => true]);
         }
         if (!$table->hasColumn('payment_error')) {
-            $table->addColumn('payment_error', 'string', ['null' => true]);
+            $table->addColumn('payment_error', 'text', ['null' => true]);
         }
         if (!$table->hasIndex(['subscription_id', 'start_date'])) {
             $table->addIndex(['subscription_id', 'start_date'], ['unique' => true]);
