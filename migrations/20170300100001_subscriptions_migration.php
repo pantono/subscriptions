@@ -60,7 +60,7 @@ final class SubscriptionsMigration extends BasePantonoMigration
             ->addColumn('end_date', 'datetime')
             ->addColumn('price_in_pence', 'integer')
             ->addColumn('date_last_attempted', 'datetime', ['null' => true])
-            ->addColumn('payment_error', 'string', ['null' => true])
+            ->addColumn('payment_error', 'text', ['null' => true])
             ->addIndex(['start_date', 'subscription_id'], ['unique' => true])
             ->create();
 
