@@ -18,6 +18,13 @@ use Symfony\Component\EventDispatcher\EventDispatcher;
 
 class SubscriptionCancellationTest extends TestCase
 {
+    public function testCancellationQueriesDoNotCompareBooleansWithNumbers(): void
+    {
+        $source = file_get_contents((new \ReflectionClass(SubscriptionsRepository::class))->getFileName());
+        self::assertIsString($source);
+        self::assertDoesNotMatchRegularExpression('/\bcancel_at_period_end\s*=\s*[01]\b/i', $source);
+    }
+
     public function testScheduledCancellationPreventsClaimAndFinishesAtBoundary(): void
     {
         [$service, $repository, $db, $subscription] = $this->setupService();

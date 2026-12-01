@@ -18,7 +18,7 @@ class SubscriptionsRepository extends DefaultRepository
     {
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
             ->set('scheduled_type_id', ':type')->set('scheduled_change_at', ':date')->set('date_updated', ':now')
-            ->where('id = :id AND status_id = :active AND cancel_at_period_end = 0 AND type_id = :current_type AND price_in_pence = :price AND next_billing_date = :date AND next_billing_date > :now AND (end_date IS NULL OR end_date > :date)')
+            ->where('id = :id AND status_id = :active AND cancel_at_period_end = FALSE AND type_id = :current_type AND price_in_pence = :price AND next_billing_date = :date AND next_billing_date > :now AND (end_date IS NULL OR end_date > :date)')
             ->setParameter('type', $typeId)->setParameter('current_type', $currentTypeId)->setParameter('price', $price)
             ->setParameter('id', $id)->setParameter('active', Subscriptions::STATUS_ACTIVE)
             ->setParameter('date', $date->format('Y-m-d H:i:s'))->setParameter('now', $now->format('Y-m-d H:i:s'))
@@ -258,7 +258,7 @@ class SubscriptionsRepository extends DefaultRepository
             $this->getDb()->createQueryBuilder()->update($subscriptionTable)
                 ->set('date_updated', 'date_updated')
                 ->where('id = (SELECT subscription_id FROM ' . $periodTable . ' WHERE id = :id)')
-                ->andWhere('cancel_at_period_end = 0 AND status_id IN (:active, :failed)')
+                ->andWhere('cancel_at_period_end = FALSE AND status_id IN (:active, :failed)')
                 ->setParameter('id', $periodId)
                 ->setParameter('active', Subscriptions::STATUS_ACTIVE)
                 ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
@@ -267,7 +267,7 @@ class SubscriptionsRepository extends DefaultRepository
                 ->set('date_last_attempted', ':now')
                 ->set('payment_error', ':error')
                 ->where('id = :id AND date_last_attempted IS NULL')
-                ->andWhere('EXISTS (SELECT 1 FROM ' . $subscriptionTable . ' s WHERE s.id = ' . $periodTable . '.subscription_id AND s.next_billing_date = ' . $periodTable . '.start_date AND s.next_billing_date <= :now AND s.status_id IN (:active, :failed) AND s.cancel_at_period_end = 0 AND (s.end_date IS NULL OR s.end_date > :now))')
+                ->andWhere('EXISTS (SELECT 1 FROM ' . $subscriptionTable . ' s WHERE s.id = ' . $periodTable . '.subscription_id AND s.next_billing_date = ' . $periodTable . '.start_date AND s.next_billing_date <= :now AND s.status_id IN (:active, :failed) AND s.cancel_at_period_end = FALSE AND (s.end_date IS NULL OR s.end_date > :now))')
                 ->setParameter('id', $periodId)
                 ->setParameter('active', Subscriptions::STATUS_ACTIVE)
                 ->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
@@ -287,7 +287,7 @@ class SubscriptionsRepository extends DefaultRepository
         $query = $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
             ->set('cancel_at_period_end', ':scheduled')->set('date_updated', ':now')
             ->where('id = :id AND status_id IN (:active, :failed)')
-            ->setParameter('id', $id)->setParameter('scheduled', $scheduled ? 1 : 0)
+            ->setParameter('id', $id)->setParameter('scheduled', $scheduled, ParameterType::BOOLEAN)
             ->setParameter('now', $now->format('Y-m-d H:i:s'))
             ->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED);
         if ($immediate) {
@@ -303,7 +303,7 @@ class SubscriptionsRepository extends DefaultRepository
     {
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
             ->set('status_id', ':cancelled')->set('end_date', ':expected_date')->set('date_updated', ':now')
-            ->where('id = :id AND status_id IN (:active, :failed) AND cancel_at_period_end = 1 AND next_billing_date = :expected_date AND next_billing_date <= :now')
+            ->where('id = :id AND status_id IN (:active, :failed) AND cancel_at_period_end = TRUE AND next_billing_date = :expected_date AND next_billing_date <= :now')
             ->setParameter('id', $id)->setParameter('cancelled', Subscriptions::STATUS_CANCELLED)
             ->setParameter('active', Subscriptions::STATUS_ACTIVE)->setParameter('failed', Subscriptions::STATUS_PAYMENT_FAILED)
             ->setParameter('expected_date', $expectedDate->format('Y-m-d H:i:s'))->setParameter('now', $now->format('Y-m-d H:i:s'))
@@ -319,7 +319,7 @@ class SubscriptionsRepository extends DefaultRepository
     {
         return $this->getDb()->createQueryBuilder()->update($this->pt('subscription'))
                 ->set('next_billing_date', ':next_date')->set('status_id', ':status')->set('date_updated', ':updated')
-                ->where('id = :id AND next_billing_date = :expected_date AND status_id IN (:active, :failed) AND cancel_at_period_end = 0')
+                ->where('id = :id AND next_billing_date = :expected_date AND status_id IN (:active, :failed) AND cancel_at_period_end = FALSE')
                 ->setParameter('id', $subscription->getId())
                 ->setParameter('expected_date', $expectedDate->format('Y-m-d H:i:s'))
                 ->setParameter('next_date', $subscription->getNextBillingDate()->format('Y-m-d H:i:s'))
